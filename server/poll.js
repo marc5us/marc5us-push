@@ -166,6 +166,9 @@ function fmtBerlin(s) {
   return d ? d.toLocaleString('de-DE', { timeZone: 'Europe/Berlin', weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : String(s);
 }
 
+// Eventname als Zusatz, z. B. ' · Sommerfest'
+const evTxt = a => (a && a.eventName ? ' · ' + a.eventName : '');
+
 // Markiert einen Schlüssel einmalig. Gibt false zurück, wenn er schon verarbeitet wurde.
 async function claimOnce(key) {
   const r = await mdb.ref('pushSent/' + key).transaction(cur => cur ? undefined : { ts: Date.now() });
@@ -319,7 +322,7 @@ async function runMassagen() {
       let b = prevByTime[a.depTime];
       if (!b && prevMap[i] && !curTimes.has(prevMap[i].depTime)) b = prevMap[i];
       if (b) used.add(b.depTime);
-      const where = a.location ? ' · ' + a.location : '';
+      const where = (a.location ? ' · ' + a.location : '') + evTxt(a);
       // Wer hat die Änderung gemacht? Ab jetzt steht changedBy im Termin.
       // Ältere Einträge ohne Feld: Admin-Stornos sind markiert, Anfragen (ausstand) kommen vom Kunden.
       const by = a.changedBy || (a.cancelledBy === 'Admin' ? 'admin' : (a.status === 'ausstand' ? 'client' : 'admin'));
@@ -329,7 +332,7 @@ async function runMassagen() {
 
       if (!b) {
         // Neuer Eintrag: Anfrage vom Kunden oder direkt vom Admin angelegt
-        if (!fromAdmin) toAdmins('Neue Terminanfrage', who + ': ' + fmtBerlin(a.depTime) + where);
+        if (!fromAdmin) toAdmins('Neue Terminanfrage von ' + who, (a.eventName ? 'für ' + a.eventName : 'Einzeltermin') + ' · ' + fmtBerlin(a.depTime) + (a.location ? ' · ' + a.location : ''));
         else if (a.status === 'aktiv') toClient(key, 'Neuer Termin', 'Am ' + fmtBerlin(a.depTime) + where);
         return;
       }
@@ -377,7 +380,7 @@ async function runMassagen() {
       if (!pb) continue;
       const digits = a.depTime.replace(/\D/g, '');
       const diff = pb.getTime() - now;
-      const where = a.location ? ' · ' + a.location : '';
+      const where = (a.location ? ' · ' + a.location : '') + evTxt(a);
 
       if (diff <= 25 * 3600e3 && diff >= 23 * 3600e3) {
         if (await claimOnce('rem_' + key + '_' + digits)) {
