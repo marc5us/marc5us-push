@@ -5,7 +5,8 @@ const DBURL = 'https://marc5us-schule-default-rtdb.europe-west1.firebasedatabase
 const DEAD = /registration-token-not-registered|invalid-registration-token/;
 const DK = ['', 'mon', 'tue', 'wed', 'thu', 'fri', ''];
 const DEF = { on: false, lead: 1, time: '17:00', mat: true, tests: true, testDays: [14, 7, 3, 1],
-  bad: true, badMin: 4, badChance: 50, motiv: false, motivTime: '08:00', qOn: false, qFrom: '21:00', qTo: '07:00' };
+  bad: true, badMin: 4, badChance: 50, motiv: false, motivTime: '08:00', qOn: false, qFrom: '21:00', qTo: '07:00',
+  ausfall: true };
 const MOT = ['Kleine Schritte jeden Tag schlagen den großen Sprint am Abend davor.',
   'Du musst nicht perfekt sein. Du musst heute nur ein kleines Stück weiterkommen.',
   'Fehler sind Notizen für deinen nächsten Erfolg.',
@@ -67,6 +68,56 @@ async function sendTo(ctx, uid, tokenMap, title, body) {
   console.log('Schule-Push an', uid, '→', title, '| ok', res.successCount, 'Fehler', res.failureCount);
 }
 
+
+// ---------- Schulausfall-Prognose (gleiche Regeln wie in der App) ----------
+const AUS_WX = /glätte|glatt|eis|frost|schnee|sturm|orkan|böen|gewitter|unwetter/i;
+const AUS_GLATT = /glätte|glatt|eis|schnee|sturm|orkan|böen/i;
+const ausCheckedAt = {};
+const ortSlug = c => (c || '').toLowerCase().replace(/[^a-zäöüß0-9]+/g, '-').replace(/^-|-$/g, '');
+const isoDay = d => new Date(d).toLocaleDateString('sv', { timeZone: 'Europe/Berlin' });
+const dayLabel = ds => new Date(ds + 'T12:00:00').toLocaleDateString('de-DE', { weekday: 'short', day: 'numeric', month: 'numeric' });
+
+async function ausfallDaten(db, o) {
+  const from = new Date(), to = new Date(Date.now() + 2 * 864e5);
+  const [w, a, m] = await Promise.all([
+    fetch(`https://api.brightsky.dev/weather?lat=${o.lat}&lon=${o.lon}&date=${isoDay(from)}&last_date=${isoDay(to)}&tz=Europe/Berlin`).then(r => r.json()),
+    fetch(`https://api.brightsky.dev/alerts?lat=${o.lat}&lon=${o.lon}`).then(r => r.json()),
+    db.ref('schulausfall/' + ortSlug(o.city)).get().then(x => x.val() || {}).catch(() => ({}))]);
+  const out = [];
+  for (let i = 0; i < 3; i++) {
+    const ds = isoDay(Date.now() + i * 864e5);
+    const hrs = (w.weather || []).filter(x => isoDay(x.timestamp) === ds);
+    const tmin = hrs.length ? Math.min(...hrs.map(x => x.temperature ?? 99)) : null;
+    const pr = hrs.reduce((t, x) => t + (x.precipitation || 0), 0);
+    const start = new Date(ds + 'T00:00:00').getTime(), end = start + 864e5;
+    const al = (a.alerts || []).filter(x => new Date(x.onset).getTime() < end && new Date(x.expires).getTime() > start
+      && AUS_WX.test((x.event_de || '') + ' ' + (x.headline_de || '')));
+    let cls = 'unwahrscheinlich', why = 'Keine relevante Wetterwarnung für diesen Tag.';
+    if (m[ds]) { cls = 'ausfall'; why = 'Schulausfall wurde gemeldet' + (m[ds].grund ? ': ' + m[ds].grund : '.'); }
+    else if (al.some(x => x.severity === 'severe' || x.severity === 'extreme')) { cls = 'sehr'; why = 'Markante Wetterwarnung für Glätte, Sturm oder Schnee.'; }
+    else if (al.some(x => x.severity === 'moderate' && AUS_GLATT.test((x.event_de || '') + ' ' + (x.headline_de || '')))) { cls = 'sehr'; why = 'Warnung vor Glätte, Schnee oder Sturm.'; }
+    else if (tmin != null && tmin <= 0 && pr > 0.5) why = 'Gefrierend und Niederschlag möglich: Glättegefahr, aber keine offizielle Warnung.';
+    out.push({ ds, cls, why });
+  }
+  return out;
+}
+
+// Einmal pro Tag und Stufe pro Konto. Prüfung höchstens alle 30 Minuten.
+async function ausfallPush(ctx, uid, c, tokenMap) {
+  const o = c.profile?.ort;
+  if (!o || typeof o.lat !== 'number' || typeof o.lon !== 'number') return;
+  if (Date.now() - (ausCheckedAt[uid] || 0) < 30 * 60e3) return;
+  ausCheckedAt[uid] = Date.now();
+  const days = await ausfallDaten(ctx.db, o);
+  for (const x of days) {
+    if (x.cls === 'unwahrscheinlich') continue;
+    if (!(await once(ctx.db, uid, `aus_${x.ds}_${x.cls}`))) continue;
+    await sendTo(ctx, uid, tokenMap,
+      x.cls === 'ausfall' ? 'Schulausfall gemeldet' : 'Schulausfall möglich',
+      `${dayLabel(x.ds)}: ${x.why}`);
+  }
+}
+
 async function runUser(ctx, uid, c) {
   const tokenMap = c.pushTokens || {};
   for (const [rid, r] of L(c.pushRequests)) {
@@ -79,6 +130,7 @@ async function runUser(ctx, uid, c) {
   const now = berlin();
   if (quiet(s, now.hm)) return;
   const send = (t, b) => sendTo(ctx, uid, tokenMap, t, b);
+  if (s.ausfall) { try { await ausfallPush(ctx, uid, c, tokenMap); } catch (e) { console.error('schule ausfall', uid, e.message); } }
   const subs = c.content?.subjects || {};
 
   // Klassenarbeiten
